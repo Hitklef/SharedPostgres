@@ -1,0 +1,43 @@
+# Settings and secrets stay on the machine they belong to.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Data never enters the repository: dumps, exports, logs.
+/dumps/
+*.dump
+*.backup
+*.bak
+*.sql.gz
+*.csv
+*.log
+
+# Local working material: plans, notes, reports, scratch files.
+/plans/
+/notes/
+/reports/
+/seed/
+/tmp/
+/scratch/
+plan.md
+*.local.md
+
+# Assistant and editor tooling.
+.claude/
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+.mcp.json
+.cursor/
+.codex/
+.gemini/
+.coai/
+.aider*
+.vscode/
+.idea/
+
+# Written on a server by deploy/deploy.sh.
+.deploy-state
+.deploy.lock

@@ -1,0 +1,136 @@
+# Tells the consumers of an application's showcase that a pull request is about to change it:
+# one issue in each consumer's repository.
+#
+# Called from the repository of the application that owns the showcase, on a pull request that
+# changes its showcase snapshot file. See docs/showcase.md for the calling workflow.
+name: Showcase change
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: The application whose showcase changes - its file name in apps/, without .sql
+        required: true
+        type: string
+      platform-repository:
+        description: This repository, as owner/name
+        required: true
+        type: string
+      repositories:
+        description: >-
+          Optional JSON object, application name to owner/name of its repository. For consumers
+          whose file in apps/ declares no repository; where both exist, this wins.
+        required: false
+        type: string
+        default: "{}"
+    secrets:
+      token:
+        description: May read this repository and write issues in every consumer's repository
+        required: true
+
+permissions: {}
+
+jobs:
+  notify:
+    name: Notify consumers
+    # A pull request from a fork gets no secrets, so it cannot notify anyone. It is skipped here
+    # and must be re-opened from a branch of the repository itself before it is merged.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    # One run at a time per pull request, so two pushes cannot both find no issue and open two.
+    concurrency:
+      group: showcase-change-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Check out the list of consumers
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.platform-repository }}
+          token: ${{ secrets.token }}
+          persist-credentials: false
+
+      - name: Open an issue for every consumer
+        env:
+          GH_TOKEN: ${{ secrets.token }}
+          APP: ${{ inputs.app }}
+          REPOSITORIES: ${{ inputs.repositories }}
+          SOURCE_REPOSITORY: ${{ github.repository }}
+          PULL_URL: ${{ github.event.pull_request.html_url }}
+          PULL_TITLE: ${{ github.event.pull_request.title }}
+          PULL_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          label=db-contract-change
+
+          [ -n "$PULL_URL" ] || { echo "::error::not called from a pull request"; exit 1; }
+          jq -e 'type == "object"' <<< "$REPOSITORIES" > /dev/null ||
+            { echo "::error::the input 'repositories' is not a JSON object"; exit 1; }
+
+          consumers="$(bash ./consumers.sh "$APP")"
+          if [ -z "$consumers" ]; then
+            echo "Nobody reads the showcase of $APP: nothing to do."
+            exit 0
+          fi
+
+          body="$(mktemp)"
+          {
+            echo "The showcase of \`$APP\`, which this project reads, is about to change."
+            echo
+            echo "- Pull request: $PULL_URL"
+            echo "- Repository: $SOURCE_REPOSITORY"
+            echo
+            echo "What to do: look at the change to the snapshot file in that pull request and"
+            echo "check every query of this project against it. Something that is changed or"
+            echo "removed stays available under its old name until the end date given in the"
+            echo "pull request; move to the new version before that date, then close this issue."
+            echo
+            echo "---"
+            echo
+            echo "Description of the pull request:"
+            echo
+            # Whole, up to what an issue can hold: the end date may stand anywhere in it.
+            printf '%s\n' "$PULL_BODY" | head -c 60000 | sed 's/^/> /'
+          } > "$body"
+
+          failed=0
+          while IFS=$'\t' read -r consumer declared; do
+            repository="$(jq -r --arg app "$consumer" '.[$app] // empty' <<< "$REPOSITORIES")"
+            if [ -z "$repository" ] && [ "$declared" != "-" ]; then
+              repository="$declared"
+            fi
+            if [ -z "$repository" ]; then
+              echo "::warning::$consumer reads $APP but no repository is known for it: nobody was told"
+              continue
+            fi
+
+            # One issue per pull request, open or closed. A later run only refreshes its text, so
+            # a changed end date reaches the consumer without a second issue.
+            existing="$(gh issue list --repo "$repository" --state all --label "$label" \
+              --search "\"$PULL_URL\" in:body" --json number --jq '.[0].number // "none"' ||
+              echo error)"
+            if [ "$existing" = error ]; then
+              echo "::error::cannot read the issues of the repository of $consumer"
+              failed=1
+              continue
+            fi
+            if [ "$existing" != none ]; then
+              if gh issue edit "$existing" --repo "$repository" --body-file "$body" > /dev/null; then
+                echo "$consumer: the existing issue was updated"
+              else
+                echo "::error::cannot update the issue in the repository of $consumer"
+                failed=1
+              fi
+              continue
+            fi
+
+            gh label create "$label" --repo "$repository" --color D93F0B \
+              --description "A showcase this project reads is changing" 2> /dev/null || true
+            if gh issue create --repo "$repository" --label "$label" \
+              --title "Showcase of $APP changes: $PULL_TITLE" --body-file "$body" > /dev/null; then
+              echo "$consumer: issue opened"
+            else
+              echo "::error::cannot open an issue in the repository of $consumer"
+              failed=1
+            fi
+          done <<< "$consumers"
+          exit "$failed"

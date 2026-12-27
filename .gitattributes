@@ -1,0 +1,2 @@
+# apply.sh runs under bash and its SQL goes to psql in a Linux container: always LF, on Windows too.
+* text=auto eol=lf

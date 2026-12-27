@@ -1,0 +1,73 @@
+# The shared database server: its own compose project, separate from every application.
+# Copy .env.example to .env and fill it in, then: docker compose up -d --wait && ./apply.sh
+name: shared-db
+
+services:
+  db:
+    # Major version AND Debian release are pinned. A different Debian release brings a different
+    # glibc, which changes text sort order under existing indexes. Moving either is a procedure
+    # of its own, never a side effect of "docker compose pull".
+    image: postgres:17-trixie
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DATABASE_NAME:?set DATABASE_NAME in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      # Read only when the data volume is first created. Checksums detect silent disk corruption.
+      POSTGRES_INITDB_ARGS: --data-checksums
+      TZ: Europe/Kyiv
+    # Sized for the 1024 MB limit below.
+    command:
+      - postgres
+      # A quarter of the container limit: the usual starting point for a dedicated server.
+      - -c
+      - shared_buffers=256MB
+      # Planner hint only, allocates nothing: shared_buffers plus the file cache the limit leaves.
+      - -c
+      - effective_cache_size=640MB
+      # Per sort or hash, not per connection: 50 connections with two sorts each take 400 MB,
+      # which still fits beside shared_buffers.
+      - -c
+      - work_mem=4MB
+      # Index builds and vacuum; one at a time in practice.
+      - -c
+      - maintenance_work_mem=64MB
+      # A handful of applications with small pools. Each idle connection costs a few MB.
+      - -c
+      - max_connections=50
+      - -c
+      - timezone=Europe/Kyiv
+      - -c
+      - log_timezone=Europe/Kyiv
+    mem_limit: 1024m
+    # Docker gives /dev/shm 64 MB by default, which parallel queries outgrow.
+    shm_size: 256m
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - apps-net
+    ports:
+      # For the owner only: reachable from the machine itself (or through an SSH tunnel to it),
+      # never from the network. Only the host port is configurable, not the address.
+      - "127.0.0.1:${DATABASE_PORT:-5432}:5432"
+    healthcheck:
+      # Over TCP on purpose: while the volume is being initialised a temporary server answers on
+      # the unix socket only, and it must not count as healthy.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+networks:
+  # Created here under this exact name. An application's compose project joins it with
+  # "external: true" and reaches the server as db:5432.
+  apps-net:
+    name: apps-net
+
+volumes:
+  # Created once by hand (docker volume create shared-db-pgdata) and not owned by this project:
+  # "docker compose down -v" cannot delete it, and renaming the project cannot lose it. Only
+  # "docker volume rm shared-db-pgdata" deletes the database.
+  pgdata:
+    name: shared-db-pgdata
+    external: true
